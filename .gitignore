@@ -30,7 +30,9 @@ Thumbs.db
 .code/
 
 # Test artifacts
-apps/contracts/*/test_snapshots/
+test_snapshots/
+__snapshots__/
+*.snap
 proptest-regressions/
 
 # JS / Node
@@ -44,6 +46,9 @@ build/
 *.tsbuildinfo
 
 package-lock.json
+
+# Locally generated pnpm stub (contains placeholder build-approval text)
+pnpm-workspace.yaml
 
 # Logs
 *.log
