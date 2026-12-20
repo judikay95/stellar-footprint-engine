@@ -12,11 +12,12 @@ import {
 } from "../footprintDiff";
 
 describe("footprintDiff", () => {
-  const xdrA = "AAAA1";
-  const xdrB = "AAAA2";
-  const xdrC = "AAAA3";
-  const b64xdrA = "BBBB1";
-  const b64xdrB = "BBBB2";
+  // Distinct canonical base64 keys (one decoded byte triple each).
+  const xdrA = Buffer.from([1, 2, 3]).toString("base64");
+  const xdrB = Buffer.from([4, 5, 6]).toString("base64");
+  const xdrC = Buffer.from([7, 8, 9]).toString("base64");
+  const b64xdrA = Buffer.from([10, 11, 12]).toString("base64");
+  const b64xdrB = Buffer.from([13, 14, 15]).toString("base64");
 
   it("returns added entries correctly", () => {
     const before: FootprintInput = { readOnly: [xdrA], readWrite: [] };
@@ -99,6 +100,42 @@ describe("footprintDiff", () => {
     expect(result.removed.readOnly).toEqual([xdrA]);
     expect(result.unchanged.readOnly).toEqual([]);
   });
+
+  it("canonicalises unpadded base64 and deduplicates repeated inputs", () => {
+    const unpadded = xdrA.replace(/=+$/, "");
+    const result = footprintDiff(
+      { readOnly: [unpadded, xdrA, unpadded], readWrite: [b64xdrB, b64xdrB] },
+      { readOnly: [xdrA], readWrite: [b64xdrB, xdrB] },
+    );
+
+    expect(result.added.readOnly).toEqual([]);
+    expect(result.added.readWrite).toEqual([xdrB]);
+    expect(result.removed.readOnly).toEqual([]);
+    expect(result.removed.readWrite).toEqual([]);
+    expect(result.unchanged.readOnly).toEqual([xdrA]);
+    expect(result.unchanged.readWrite).toEqual([b64xdrB]);
+    expect(result.modified).toEqual([]);
+    expect(result.added.readWrite).toHaveLength(1);
+    expect(result.unchanged.readOnly).toHaveLength(1);
+  });
+
+  it("exposes read-only to read-write transitions as modified entries", () => {
+    const result = footprintDiff(
+      { readOnly: [xdrA], readWrite: [xdrB] },
+      { readOnly: [xdrB], readWrite: [xdrA, xdrA] },
+    );
+
+    expect(result.modified).toEqual([
+      { xdr: xdrA, from: "readOnly", to: "readWrite" },
+      { xdr: xdrB, from: "readWrite", to: "readOnly" },
+    ]);
+    expect(result.added.readOnly).toEqual([]);
+    expect(result.added.readWrite).toEqual([]);
+    expect(result.removed.readOnly).toEqual([]);
+    expect(result.removed.readWrite).toEqual([]);
+    expect(result.unchanged.readOnly).toEqual([]);
+    expect(result.unchanged.readWrite).toEqual([]);
+  });
 });
 
 describe("formatDiffAsMarkdown", () => {
@@ -148,6 +185,9 @@ describe("formatDiffAsMarkdown", () => {
         after as FootprintInput,
       );
       const original = JSON.stringify(diff);
+      expect(diff.modified).toEqual([
+        expect.objectContaining({ xdr: contract }),
+      ]);
       const markdown = formatDiffAsMarkdown(diff);
       expect(markdown).toContain(
         `| modified | ContractData | ${StellarSdk.StrKey.encodeContract(Buffer.alloc(32, 1))} | ${mode} |`,
