@@ -74,4 +74,47 @@ describe("optimizeFootprint", () => {
       removedCount: 2,
     });
   });
+
+  it("collapses duplicate keys inside readOnly and readWrite", () => {
+    const result = optimizeFootprint([A, A, B], [B, B, C]);
+    expect(result.readOnly).toEqual([A]);
+    expect(result.readWrite).toEqual([B, C]);
+    expect(result.optimized).toBe(true);
+    expect(result.stats).toMatchObject({
+      originalReadOnlyCount: 3,
+      optimizedReadOnlyCount: 1,
+      prunedCount: 1,
+      deduplicatedReadOnlyCount: 1,
+      deduplicatedReadWriteCount: 1,
+      removedCount: 3,
+    });
+  });
+
+  it("marks footprints with only intra-array duplicates as optimized", () => {
+    const result = optimizeFootprint([A, A], [B]);
+    expect(result.readOnly).toEqual([A]);
+    expect(result.readWrite).toEqual([B]);
+    expect(result.optimized).toBe(true);
+    expect(result.stats).toMatchObject({
+      optimizedReadOnlyCount: 1,
+      prunedCount: 0,
+      deduplicatedReadOnlyCount: 1,
+      deduplicatedReadWriteCount: 0,
+      removedCount: 1,
+    });
+  });
+
+  it("computes byte savings from decoded XDR sizes of removed entries", () => {
+    const result = optimizeFootprint([A, B, B_EQUIV], [B, C, C]);
+    const bytes = (xdr: string): number => Buffer.from(xdr, "base64").length;
+    expect(result.stats.estimatedByteFeeSavings).toBe(
+      // B pruned from readOnly (covered by readWrite) plus one duplicate B in
+      // readOnly and one duplicate C in readWrite.
+      bytes(B.xdr) + bytes(B_EQUIV.xdr) + bytes(C.xdr),
+    );
+    expect(result.stats.prunedCount).toBe(1);
+    expect(result.stats.removedCount).toBe(3);
+    expect(result.readOnly).toEqual([A]);
+    expect(result.readWrite).toEqual([B, C]);
+  });
 });

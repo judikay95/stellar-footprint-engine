@@ -2,23 +2,21 @@ import type { FootprintEntry } from "./footprintParser";
 import { logger } from "../utils/logger";
 
 /**
- * Per-entry byte cost approximation for fee-savings calculation.
- * Each ledger key read-only slot costs ~100 stroops; we use 100 as a
- * conservative estimate when the actual fee schedule is not available.
- */
-const BYTES_PER_ENTRY_ESTIMATE = 100;
-
-/**
  * Result of footprint optimization
  */
 export interface FootprintStats {
   originalReadOnlyCount: number;
   optimizedReadOnlyCount: number;
+  /** Total entries dropped from the optimized footprint (pruned or duplicates). */
   removedCount: number;
   /** Number of readOnly keys pruned because they were covered by readWrite. */
   prunedCount: number;
-  /** Estimated byte-fee savings from pruning redundant readOnly entries. */
+  /** Decoded XDR byte savings across every removed entry. */
   estimatedByteFeeSavings: number;
+  /** Number of duplicate readWrite keys collapsed into a single entry. */
+  deduplicatedReadWriteCount: number;
+  /** Number of duplicate readOnly keys collapsed into a single entry. */
+  deduplicatedReadOnlyCount: number;
 }
 
 export interface OptimizationResult {
@@ -34,22 +32,52 @@ export interface OptimizationResult {
 
 /**
  * Canonicalise a footprint entry key to a stable base64 string for set
- * membership checks.  The `.xdr` field already stores the raw base64 that
- * came off the wire, so we normalise padding and use that directly rather
- * than introducing a lossy hash.
+ * membership checks. Re-encoding through Buffer normalises padding so two
+ * strings carrying the same wire bytes compare equal.
  */
 function toCanonicalBase64(xdr: string): string {
-  // Strip any trailing whitespace then re-pad to a multiple of 4 so that
-  // two strings representing the same bytes compare equal.
-  const stripped = xdr.trim().replace(/=+$/, "");
-  const padded = stripped + "=".repeat((4 - (stripped.length % 4)) % 4);
-  return padded;
+  return Buffer.from(xdr, "base64").toString("base64");
+}
+
+/** Decoded byte length of a base64 ledger key. */
+function decodedByteLength(xdr: string): number {
+  return Buffer.from(xdr, "base64").length;
+}
+
+interface Deduplicated {
+  kept: FootprintEntry[];
+  duplicates: number;
+  duplicateBytes: number;
+}
+
+/** Collapse duplicate canonical keys, keeping the first occurrence. */
+function deduplicate(entries: FootprintEntry[]): Deduplicated {
+  const seen = new Set<string>();
+  const kept: FootprintEntry[] = [];
+  let duplicates = 0;
+  let duplicateBytes = 0;
+  for (const entry of entries) {
+    const key = toCanonicalBase64(entry.xdr);
+    if (seen.has(key)) {
+      duplicates += 1;
+      duplicateBytes += decodedByteLength(entry.xdr);
+      continue;
+    }
+    seen.add(key);
+    kept.push(entry);
+  }
+  return { kept, duplicates, duplicateBytes };
 }
 
 /**
- * Optimize footprint by removing read-only entries that are already in read-write.
- * Entries in readWrite imply read access, so redundant readOnly entries can be
- * removed without any data loss.
+ * Optimize footprint by removing read-only entries that are already in
+ * read-write and collapsing duplicate keys inside each array. Entries in
+ * readWrite imply read access, so redundant readOnly entries can be removed,
+ * and duplicate keys inside a LedgerFootprint are protocol-invalid, so only
+ * unique keys are emitted.
+ *
+ * Byte savings are computed from the decoded XDR size of every removed entry
+ * instead of a fixed per-entry constant.
  *
  * @param readOnly  - Array of read-only footprint entries
  * @param readWrite - Array of read-write footprint entries
@@ -59,21 +87,36 @@ export function optimizeFootprint(
   readOnly: FootprintEntry[],
   readWrite: FootprintEntry[],
 ): OptimizationResult {
-  // Build a canonical set of all base64 keys that appear in readWrite.
-  const readWriteKeys = new Set(readWrite.map((e) => toCanonicalBase64(e.xdr)));
+  // Duplicate keys inside readWrite itself are protocol-invalid; keep one.
+  const deduplicatedReadWrite = deduplicate(readWrite);
+  // Duplicate keys inside readOnly itself are likewise collapsed.
+  const deduplicatedReadOnly = deduplicate(readOnly);
 
-  // Filter out readOnly entries whose canonical key is covered by readWrite.
-  const optimizedReadOnly = readOnly.filter(
-    (entry) => !readWriteKeys.has(toCanonicalBase64(entry.xdr)),
+  // Canonical set of all base64 keys that appear in readWrite.
+  const readWriteKeys = new Set(
+    deduplicatedReadWrite.kept.map((e) => toCanonicalBase64(e.xdr)),
   );
 
-  const prunedCount = readOnly.length - optimizedReadOnly.length;
-  const removedCount = prunedCount;
-  const optimized = prunedCount > 0;
+  // Filter out readOnly entries whose canonical key is covered by readWrite.
+  const pruned: FootprintEntry[] = [];
+  const optimizedReadOnly = deduplicatedReadOnly.kept.filter((entry) => {
+    if (readWriteKeys.has(toCanonicalBase64(entry.xdr))) {
+      pruned.push(entry);
+      return false;
+    }
+    return true;
+  });
 
-  // Estimate byte-fee savings: each pruned entry saves approximately
-  // BYTES_PER_ENTRY_ESTIMATE bytes worth of fees.
-  const estimatedByteFeeSavings = prunedCount * BYTES_PER_ENTRY_ESTIMATE;
+  const prunedCount = pruned.length;
+  const removedCount =
+    prunedCount +
+    deduplicatedReadOnly.duplicates +
+    deduplicatedReadWrite.duplicates;
+  const optimized = removedCount > 0;
+  const estimatedByteFeeSavings =
+    pruned.reduce((sum, entry) => sum + decodedByteLength(entry.xdr), 0) +
+    deduplicatedReadOnly.duplicateBytes +
+    deduplicatedReadWrite.duplicateBytes;
 
   const stats: FootprintStats = {
     originalReadOnlyCount: readOnly.length,
@@ -81,6 +124,8 @@ export function optimizeFootprint(
     removedCount,
     prunedCount,
     estimatedByteFeeSavings,
+    deduplicatedReadWriteCount: deduplicatedReadWrite.duplicates,
+    deduplicatedReadOnlyCount: deduplicatedReadOnly.duplicates,
   };
 
   if (optimized) {
@@ -89,15 +134,18 @@ export function optimizeFootprint(
         originalReadOnlyCount: stats.originalReadOnlyCount,
         optimizedReadOnlyCount: stats.optimizedReadOnlyCount,
         prunedCount: stats.prunedCount,
+        deduplicatedReadOnlyCount: stats.deduplicatedReadOnlyCount,
+        deduplicatedReadWriteCount: stats.deduplicatedReadWriteCount,
+        removedCount: stats.removedCount,
         estimatedByteFeeSavings: stats.estimatedByteFeeSavings,
       },
-      "footprint optimizer: pruned redundant readOnly keys covered by readWrite",
+      "footprint optimizer: pruned redundant readOnly keys and collapsed duplicate ledger keys",
     );
   }
 
   return {
     readOnly: optimizedReadOnly,
-    readWrite,
+    readWrite: deduplicatedReadWrite.kept,
     optimized,
     rawFootprint: {
       readOnly,
